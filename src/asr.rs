@@ -70,6 +70,9 @@ pub struct Play {
 	pub cue: Cue,
 	pub start_time_ms: i64,
 	pub prepare: bool, // started held, sounding from the `Pause(false)` that releases it
+	// Frames after its pass begins that the play does: the whole playback, its passes' control with
+	// it, as if the grid were that much later. 0 is the library's.
+	pub offset: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -257,6 +260,7 @@ struct PlayState {
 	program: Arc<CueProgram>,
 	pitches: Vec<Vec<Option<f32>>>, // in cents, per track, per layer
 	start_time_ms: i64,
+	offset: u64,
 	controls: BTreeMap<u32, f32>, // the player's AISAC controls when it played
 }
 
@@ -266,12 +270,22 @@ struct Playback {
 	// Where the first sample comes out: the pass after the command's tick, its own tick's pass when
 	// the player was still held, or when the command releases a prepared play
 	onset_pass: usize,
-	onset: u64,           // where `onset_pass` begins
+	onset: u64,           // where `onset_pass` begins, for this playback
 	origin_us: i64,       // the clock when the cue started, which anchors its timeline
 	release: Option<u64>, // where a stop began the release; silent from `release + PRODUCTION_CHUNK`
 }
 
 impl Playback {
+	// Where pass `pass` begins for this playback: the grid's, moved by its offset
+	fn start(&self, grid: &PassGrid, pass: usize) -> u64 {
+		grid.start(pass) + self.play.offset
+	}
+
+	// The pass of this playback's that frame `frame` is in
+	fn pass_of(&self, grid: &PassGrid, frame: u64) -> usize {
+		grid.pass_of(frame - self.play.offset)
+	}
+
 	// Where a layer authored at `start_ms` begins, and how far into its waveform. A start time seeks
 	// the cursor, which advances any layer it has passed.
 	fn place(&self, grid: &PassGrid, start_ms: u32, rate: i64) -> (u64, usize) {
@@ -291,7 +305,7 @@ impl Playback {
 		while (grid.cursor_us(pass) - self.origin_us).div_euclid(1000) < want {
 			pass += 1;
 		}
-		(grid.start(pass).max(self.onset), 0)
+		(self.start(grid, pass).max(self.onset), 0)
 	}
 
 	// Past the last sample if nothing stops it
@@ -309,7 +323,7 @@ impl Playback {
 	}
 
 	fn stopping(&self, grid: &PassGrid, pass: usize) -> bool {
-		self.release.is_some_and(|r| grid.start(pass) >= r)
+		self.release.is_some_and(|r| self.start(grid, pass) >= r)
 	}
 }
 
@@ -690,7 +704,7 @@ impl AsrMixer {
 					graph,
 					approximated,
 				)?;
-				let pass = grid.pass_of(start);
+				let pass = playback.pass_of(grid, start);
 				// A voice new in this pass has no previous value, so its first pass steps.
 				let first = automation(playback, grid, &graphs, pass);
 				out.push(Voice {
@@ -705,7 +719,7 @@ impl AsrMixer {
 					graphs: graphs.clone(),
 					sends,
 					pass,
-					pass_end: grid.start(pass + 1),
+					pass_end: playback.start(grid, pass + 1),
 					previous: first,
 					target: first,
 				});
@@ -901,6 +915,7 @@ impl AsrStream {
 					program,
 					pitches,
 					start_time_ms: play.start_time_ms,
+					offset: play.offset,
 					controls: slot.controls.clone(),
 				};
 				if play.prepare {
@@ -910,9 +925,9 @@ impl AsrStream {
 				let occupied = slot.occupied_until.is_some_and(|f| issued_at < f);
 				let onset_pass = command.tick as usize + usize::from(!occupied);
 				Playback {
+					onset: grid.start(onset_pass) + state.offset,
 					play: state,
 					onset_pass,
-					onset: grid.start(onset_pass),
 					origin_us: grid.clock_after(command.tick as usize),
 					release: None,
 				}
@@ -923,9 +938,9 @@ impl AsrStream {
 				let Some(state) = slot.held.take() else { return Ok(()) };
 				let onset_pass = command.tick as usize;
 				Playback {
+					onset: grid.start(onset_pass) + state.offset,
 					play: state,
 					onset_pass,
-					onset: grid.start(onset_pass),
 					origin_us: grid.clock_after(onset_pass),
 					release: None,
 				}
@@ -1135,11 +1150,12 @@ fn render_voice(
 	for frame in from..to {
 		while frame >= voice.pass_end {
 			voice.pass += 1;
-			voice.pass_end = grid.start(voice.pass + 1);
+			voice.pass_end = playback.start(grid, voice.pass + 1);
 			voice.previous = voice.target;
 			voice.target = automation(playback, grid, &voice.graphs, voice.pass);
 		}
-		let automation = crossfade(voice.previous, voice.target, frame - grid.start(voice.pass));
+		let automation =
+			crossfade(voice.previous, voice.target, frame - playback.start(grid, voice.pass));
 		if frame == from {
 			for &(bus, level) in &voice.sends {
 				let now = level * ((voice.gain * automation) * voice.category_volume);

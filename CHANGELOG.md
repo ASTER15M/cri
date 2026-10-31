@@ -3,6 +3,13 @@
 Every release is tagged `v<version>`. Versions follow semver; before 1.0, a minor bump (0.1 → 0.2)
 is a breaking change and a patch bump (0.1.0 → 0.1.1) is not.
 
+## Unreleased
+
+- **Breaking:** `asr::Play` has `offset`, the frames after its pass begins that the play does. The
+  whole playback moves, its layers and its passes' control with it, as if the pass grid were that
+  much later; the production blocks stay where they are, so only their anti-denormal pulse lands
+  elsewhere on it. 0 renders as before, bit for bit.
+
 ## 0.4.0
 
 - **Breaking:** `acb::program::CueSheet`, `asr::AsrMixer` and `asr::AsrStream` own what they read
