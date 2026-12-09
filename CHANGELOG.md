@@ -3,7 +3,7 @@
 Every release is tagged `v<version>`. Versions follow semver; before 1.0, a minor bump (0.1 → 0.2)
 is a breaking change and a patch bump (0.1.0 → 0.1.1) is not.
 
-## Unreleased
+## 0.5.0
 
 - **Breaking:** `asr::Play` has `offset`, the frames after its pass begins that the play does. The
   whole playback moves, its layers and its passes' control with it, as if the pass grid were that
