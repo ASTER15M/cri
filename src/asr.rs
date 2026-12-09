@@ -908,7 +908,7 @@ impl AsrStream {
 				if slot.active.is_some() || slot.held.is_some() {
 					return Err(fail("the player is already playing".into()));
 				}
-				let program = self.mixer.program(play.sheet, &play.cue)?;
+				let program = pick_track(self.mixer.program(play.sheet, &play.cue)?, &mut slot.rng);
 				let pitches = draw_pitches(&program, &mut slot.rng);
 				let state = PlayState {
 					sheet: play.sheet,
@@ -1077,8 +1077,12 @@ impl AsrStream {
 // What the mixer refuses: anything a program carries that it would otherwise ignore
 fn renderable(program: &CueProgram) -> Result<()> {
 	let refuse = |what: String| Err(Error::unrenderable(format!("cue {}: {what}", program.name)));
-	if program.sequence_type != SequenceType::Polyphonic {
-		return refuse(format!("a {:?} sequence", program.sequence_type));
+	match program.sequence_type {
+		SequenceType::Polyphonic => {}
+		// Where the loop reads weights from when the sequence has none is unread.
+		SequenceType::Random if program.tracks.iter().all(|t| t.weight.is_some()) => {}
+		SequenceType::Random => return refuse("a Random sequence without weights".into()),
+		other => return refuse(format!("a {other:?} sequence")),
 	}
 	if !program.action_tracks.is_empty() {
 		return refuse("action tracks".into());
@@ -1344,6 +1348,31 @@ fn sample(pcm: &[f32], source_frames: usize, step: u32, offset: u64, skip: usize
 	(lerp(0), lerp(1))
 }
 
+// A Random sequence plays one track, drawn from the player's generator before any pitch: a draw in
+// `0..=Σweight` picks the first track whose running weight reaches it, so the first track has one
+// chance more than its weight. A draw past every track, which needs zero weights, plays none. The
+// sums are 16-bit.
+fn pick_track(program: Arc<CueProgram>, rng: &mut [u32; 4]) -> Arc<CueProgram> {
+	if program.sequence_type != SequenceType::Random {
+		return program;
+	}
+	let weights: Vec<u16> = program.tracks.iter().map(|t| t.weight.unwrap_or(0)).collect();
+	let total = weights.iter().fold(0u16, |sum, &w| sum.wrapping_add(w));
+	let span = match total {
+		0 => weights.len().saturating_sub(1) as u32,
+		total => u32::from(total),
+	};
+	let drawn = (next(rng) % (span + 1)) as u16;
+	let mut run = 0u16;
+	let picked = weights.iter().position(|&w| {
+		run = run.wrapping_add(w);
+		run >= drawn
+	});
+	let mut one = CueProgram::clone(&program);
+	one.tracks = picked.map(|i| program.tracks[i].clone()).into_iter().collect();
+	Arc::new(one)
+}
+
 // Each layer's pitch, the innermost scope's. A random scope draws from the player's generator
 // once: the sequence's for the whole cue, then each track's in track order.
 fn draw_pitches(program: &CueProgram, rng: &mut [u32; 4]) -> Vec<Vec<Option<f32>>> {
@@ -1581,6 +1610,54 @@ mod tests {
 			let got = draw(&mut players[p].clone(), 30.0, 255.0);
 			assert!((got - want).abs() < 0.01, "player {p}: {got}");
 		}
+	}
+
+	// A Random sequence of four tracks weighted 1, 2, 3 and 4 played 40 times on the first player
+	#[test]
+	fn random_tracks() {
+		let track = |i: usize| crate::acb::program::ProgramTrack {
+			track_index: Some(i),
+			params: Vec::new(),
+			local_aisacs: Vec::new(),
+			global_aisacs: Vec::new(),
+			weight: Some(i as u16 + 1),
+			events: Vec::new(),
+			layers: Vec::new(),
+			nested: Vec::new(),
+			end_ms: None,
+		};
+		let program = Arc::new(CueProgram {
+			cue_index: 0,
+			cue_id: 0,
+			name: "random".into(),
+			length_ms: -1,
+			sequence_index: Some(0),
+			sequence_type: SequenceType::Random,
+			params: Vec::new(),
+			local_aisacs: Vec::new(),
+			global_aisacs: Vec::new(),
+			tracks: (0..4).map(track).collect(),
+			action_tracks: Vec::new(),
+		});
+		renderable(&program).unwrap();
+		let mut global = seeded(0);
+		let mut rng = seeded(next(&mut global) % 0x8000_0000);
+		let picks: Vec<usize> = (0..40)
+			.map(|_| {
+				let one = pick_track(program.clone(), &mut rng);
+				assert_eq!(one.tracks.len(), 1);
+				one.tracks[0].track_index.unwrap()
+			})
+			.collect();
+		let want = [
+			0, 0, 0, 1, 2, 2, 1, 2, 3, 0, 2, 1, 1, 0, 0, 2, 3, 2, 3, 2, 1, 2, 0, 3, 3, 3, 3, 3, 3, 1, 0,
+			3, 1, 3, 2, 2, 2, 2, 3, 0,
+		];
+		assert_eq!(picks, want);
+
+		let mut unweighted = CueProgram::clone(&program);
+		unweighted.tracks.iter_mut().for_each(|t| t.weight = None);
+		assert!(renderable(&unweighted).is_err());
 	}
 
 	// A live player renders on the audio device's thread.

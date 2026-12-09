@@ -9,6 +9,9 @@ is a breaking change and a patch bump (0.1.0 → 0.1.1) is not.
   whole playback moves, its layers and its passes' control with it, as if the pass grid were that
   much later; the production blocks stay where they are, so only their anti-denormal pulse lands
   elsewhere on it. 0 renders as before, bit for bit.
+- `asr` plays a Random sequence: one track, picked by a draw over its `TrackValues` weights from
+  the player's generator, before any pitch draw. One without weights, and RandomNoRepeat, are still
+  refused.
 
 ## 0.4.0
 
